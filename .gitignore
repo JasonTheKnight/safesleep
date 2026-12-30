@@ -1,0 +1,10 @@
+# Android packages and signing sidecars
+*.apk
+*.apk.idsig
+*.apks
+*.aab
+
+# Gradle build outputs and caches
+build/
+.gradle/
+.DS_Store
