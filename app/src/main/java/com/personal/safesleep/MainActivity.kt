@@ -57,6 +57,7 @@ fun SafeSleepScreen() {
         mutableStateOf(prefs.getBoolean(SafeSleepService.AUTO_ALERTS, SafeSleepService.DEFAULT_AUTO_ALERTS))
     }
 
+    val outputPaused by SafeSleepService.outputPaused.collectAsState()
     val isRunning by SafeSleepService.isRunning.collectAsState()
     val currentDb by SafeSleepService.currentDb.collectAsState()
     val phase by SafeSleepService.phase.collectAsState()
@@ -125,6 +126,7 @@ fun SafeSleepScreen() {
                     ) {
                         Text(
                             text = when {
+                                outputPaused -> "AUDIO PAUSED — MIC MONITORING"
                                 phase == PlaybackPhase.FADING_OUT -> "NOISE DETECTED — FADING OUT"
                                 phase == PlaybackPhase.MUTED -> "MUTED — WAITING FOR QUIET"
                                 phase == PlaybackPhase.FADING_IN -> "QUIET — FADING IN"
@@ -246,6 +248,16 @@ fun SafeSleepScreen() {
                     modifier = Modifier.align(Alignment.CenterHorizontally)
                 ) {
                     Text("Send Test Alert to Zepp Watch")
+                }
+            }
+
+            if (outputPaused) {
+                Button(onClick = {
+                    context.startService(Intent(context, SafeSleepService::class.java).apply {
+                        action = SafeSleepService.ACTION_RESUME
+                    })
+                }, modifier = Modifier.fillMaxWidth()) {
+                    Text("RESUME AUDIO")
                 }
             }
 

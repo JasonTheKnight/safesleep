@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.*
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.view.KeyEvent
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -23,6 +26,7 @@ class SafeSleepService : Service() {
 
     companion object {
         const val ACTION_START = "ACTION_START"
+        const val ACTION_RESUME = "ACTION_RESUME"
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_TEST_ALERT = "ACTION_TEST_ALERT"
 
@@ -37,11 +41,13 @@ class SafeSleepService : Service() {
         const val CHANNEL_SERVICE = "safesleep_service"
         const val CHANNEL_ALERT = "safesleep_emergency_alert"
 
+        val outputPaused = MutableStateFlow(false)
         val isRunning = MutableStateFlow(false)
         val currentDb = MutableStateFlow(-90f)
         val phase = MutableStateFlow(PlaybackPhase.NORMAL)
     }
 
+    private var mediaSession: MediaSession? = null
     private var player: ExoPlayer? = null
     private var audioRecord: AudioRecord? = null
     private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -60,6 +66,7 @@ class SafeSleepService : Service() {
                     startGuard(Uri.parse(uriStr))
                 }
             }
+            ACTION_RESUME -> if (outputPaused.value) player?.play()
             ACTION_STOP -> stopGuard()
             ACTION_TEST_ALERT -> fireZeppAlert("Test Alert: Zepp watch connection verified!")
         }
@@ -81,17 +88,66 @@ class SafeSleepService : Service() {
             startForeground(101, notification)
         }
 
+        if (mediaSession == null) createMediaSession()
+
         // 1. Start Gapless White Noise Playback (preserves Bluetooth A2DP stereo)
         player?.release()
-        player = ExoPlayer.Builder(this).build().apply {
+        outputPaused.value = false
+        player = ExoPlayer.Builder(this).setHandleAudioBecomingNoisy(true).build().apply {
+            addListener(object : Player.Listener {
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    outputPaused.value = !playWhenReady
+                    updatePlaybackState(playWhenReady)
+                    val status = if (playWhenReady) "Monitoring room noise"
+                        else "Audio paused — monitoring continues."
+                    getSystemService(NotificationManager::class.java)
+                        .notify(101, buildServiceNotification(status))
+                }
+            })
             setMediaItem(MediaItem.fromUri(audioUri))
             repeatMode = Player.REPEAT_MODE_ONE
             prepare()
             play()
         }
 
+        watchOutput()
+
         // 2. Start Pixel Built-In Microphone Listener
         startMicMonitoring()
+    }
+
+    private fun createMediaSession() {
+        mediaSession = MediaSession(this, "SafeSleep").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onSkipToNext() {
+                    player?.let { it.playWhenReady = !it.playWhenReady }
+                }
+
+                override fun onPlay() { player?.play() }
+                override fun onPause() { player?.pause() }
+
+                @Suppress("DEPRECATION")
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    val key = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                    if (key?.keyCode != KeyEvent.KEYCODE_MEDIA_NEXT) {
+                        return super.onMediaButtonEvent(mediaButtonIntent)
+                    }
+                    // Consume key-up and repeats so a held button toggles only once.
+                    if (key.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) onSkipToNext()
+                    return true
+                }
+            })
+            isActive = true
+        }
+    }
+
+    private fun updatePlaybackState(playing: Boolean) {
+        val state = if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        mediaSession?.setPlaybackState(PlaybackState.Builder()
+            .setActions(PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_PLAY_PAUSE or
+                PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+            .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (playing) 1f else 0f)
+            .build())
     }
 
     @SuppressLint("MissingPermission")
@@ -161,12 +217,60 @@ class SafeSleepService : Service() {
         }
     }
 
+    private var stopWatching: (() -> Unit)? = null
+
+    private fun watchOutput() {
+        stopWatching?.invoke()
+        val audio = getSystemService(AudioManager::class.java)
+        val router = getSystemService(MediaRouter::class.java)
+        val media = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+
+        fun outputs(): Set<Int> = if (Build.VERSION.SDK_INT >= 33) {
+            audio.getAudioDevicesForAttributes(media).map { it.id }.toSet()
+        } else {
+            audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.id }.toSet()
+        }
+
+        var previous = outputs()
+        fun checkOutput() {
+            val current = outputs()
+            if (current != previous) player?.pause()
+            previous = current
+        }
+
+        val devices = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<AudioDeviceInfo>) = checkOutput()
+            override fun onAudioDevicesRemoved(removed: Array<AudioDeviceInfo>) = checkOutput()
+        }
+        // A user can switch between devices that are already connected.
+        val routes = object : MediaRouter.SimpleCallback() {
+            override fun onRouteSelected(router: MediaRouter, type: Int, info: MediaRouter.RouteInfo) {
+                previous = outputs()
+                player?.pause()
+            }
+
+            override fun onRouteChanged(router: MediaRouter, info: MediaRouter.RouteInfo) = checkOutput()
+        }
+        audio.registerAudioDeviceCallback(devices, null)
+        router.addCallback(MediaRouter.ROUTE_TYPE_LIVE_AUDIO, routes)
+        stopWatching = {
+            audio.unregisterAudioDeviceCallback(devices)
+            router.removeCallback(routes)
+        }
+    }
+
     private fun stopGuard() {
+        stopWatching?.invoke()
+        stopWatching = null
+        outputPaused.value = false
         phase.value = PlaybackPhase.NORMAL
         isRunning.value = false
         currentDb.value = -90f
         monitorJob?.cancel()
 
+        mediaSession?.release()
+        mediaSession = null
         player?.stop()
         player?.release()
         player = null
